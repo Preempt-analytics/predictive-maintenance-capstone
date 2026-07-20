@@ -373,9 +373,9 @@ To surface GitHub Actions results in DagsHub: go to your DagsHub repo → **Sett
 
 ## Team
 
-| Name | GitHub |
-| ---- | ------ |
-| Nate | @x     |
-| Ivo  | @y     |
+| Name | GitHub                                                |
+| ---- | ------------------------------------------------------ |
+| Nate | [@envelopingCODE](https://github.com/envelopingCODE) |
+| Ivo  | [@undorigo](https://github.com/undorigo)             |
 
 neuefische AI Engineering Bootcamp · Cohort 2026
