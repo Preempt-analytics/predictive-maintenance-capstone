@@ -266,15 +266,17 @@ docker compose up monitor
 | Result of every check (drift yes/no, retrain fired yes/no) | `reports/monitor_log.jsonl` — one line per run, never overwritten |
 | Drift report (written when drift is detected) | `reports/drift_report.html` |
 
-**Check interval:** set inside `scripts/monitor.py`. Ships with a 5-minute interval for demos — switch to the daily schedule before deploying:
+**Check interval:** set inside `scripts/monitor.py`. Ships with a 1-minute interval so you can see the pipeline run without waiting — switch to the daily schedule before deploying:
 
 ```python
-# Demo (ships enabled):
-schedule.every(5).minutes.do(check_drift)
+# Ships enabled:
+schedule.every(1).minutes.do(check_drift)
 
 # Production — comment out the line above, uncomment this one:
 schedule.every().day.at("02:00").do(check_drift)
 ```
+
+**Retraining rate limit:** to protect the shared GitHub Actions/DagsHub pipeline from being flooded (by a runaway loop, a bot, or just several people testing at once), retraining is capped at 10 triggers per rolling hour — enforced both by `export_simulation_to_parquet.py` before it pushes and, independently, by a check inside `retrain.yml` itself. Past the limit, your sensor data still uploads normally; only the retraining trigger is skipped until the hour rolls forward.
 
 ---
 
