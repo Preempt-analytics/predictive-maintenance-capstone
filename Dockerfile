@@ -35,10 +35,14 @@ FROM python:3.11-slim
 # git is not included in the slim image but is required by the monitor service:
 # when drift is detected, export_simulation_to_parquet.py runs git commit and
 # git push to update retrain.trigger and fire the GitHub Actions workflow.
+# openssh-client provides the `ssh` binary that export_simulation_to_parquet.py's
+# GIT_SSH_COMMAND needs when GIT_SSH_KEY_B64 is set (the deploy-key push path) —
+# without it, that path fails with "ssh: command not found" the first time it's
+# actually used, since git push falls back to invoking `ssh` as a subprocess.
 # --no-install-recommends keeps the layer small by skipping optional extras.
 # The rm cleans up the apt cache so it is not frozen into the image layer.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 
