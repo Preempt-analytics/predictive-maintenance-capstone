@@ -432,6 +432,59 @@ def _recent_retrain_count(window_seconds: int = RETRAIN_WINDOW_SECONDS) -> int |
     return count
 
 
+# ── Friendly error translation ───────────────────────────────────────────────
+# dvc and git report failures as raw CLI stderr — DNS errors, auth rejections,
+# merge conflicts — which means nothing to someone who isn't debugging git or
+# dvc for a living. This maps the handful of failure signatures actually seen
+# in this pipeline (no internet, expired credentials, a stale local commit) to
+# one plain-English line, printed above the raw text so a developer debugging
+# the same log still gets full detail.
+_FAILURE_SIGNATURES: list[tuple[tuple[str, ...], str]] = [
+    (
+        ("Name or service not known", "nodename nor servname",
+         "Temporary failure in name resolution", "getaddrinfo failed",
+         "Could not resolve host"),
+        "No internet connection - this machine could not reach the network at all. "
+        "Your data is safe locally; the next check will retry automatically.",
+    ),
+    (
+        ("Connection refused", "Connection timed out", "Max retries exceeded",
+         "Could not connect"),
+        "Could not reach DagsHub/GitHub - the network is up but the remote server "
+        "did not respond. The next check will retry automatically.",
+    ),
+    (
+        ("401", "403", "Authentication failed", "Permission denied (publickey)",
+         "could not read Username"),
+        "Login to DagsHub/GitHub failed - the credentials may have expired or "
+        "changed. Check .env against the project's DagsHub settings.",
+    ),
+    (
+        ("rejected", "non-fast-forward", "Updates were rejected"),
+        "Someone (or something) else pushed changes to this repo first. "
+        "Pull the latest changes, then retry.",
+    ),
+    (
+        ("nothing to commit",),
+        "Nothing new to save - this export produced no changes since the last push.",
+    ),
+    (
+        ("No space left on device",),
+        "This computer is out of disk space.",
+    ),
+]
+
+
+def _diagnose_failure(output: str) -> str | None:
+    """Match dvc/git failure text against known signatures; return a plain-English
+    cause, or None when the failure doesn't match anything we've seen before
+    (the raw output is still shown in that case — nothing is hidden)."""
+    for signatures, message in _FAILURE_SIGNATURES:
+        if any(sig in output for sig in signatures):    # first matching signature wins
+            return message
+    return None
+
+
 def _push_to_remote(
     data_path: Path, n_rows: int, trigger_retrain: bool = False, verb: str = "add"
 ) -> None:
@@ -523,8 +576,13 @@ def _push_to_remote(
                 env=subprocess_env,   # None → inherit parent env; dict → SSH key injected
             )
             if result.returncode != 0:
-                click.echo(f"\nERROR: `{' '.join(cmd)}` failed:", err=True)
-                click.echo(result.stderr or result.stdout, err=True)
+                output    = result.stderr or result.stdout
+                diagnosis = _diagnose_failure(output)
+                click.echo(f"\nERROR: `{' '.join(cmd)}` failed.", err=True)
+                if diagnosis:
+                    click.echo(f"  {diagnosis}", err=True)
+                click.echo("\n  Technical detail:", err=True)
+                click.echo(f"  {output}", err=True)
                 sys.exit(1)
             if result.stdout.strip():
                 click.echo(result.stdout.strip())
@@ -534,7 +592,7 @@ def _push_to_remote(
 
     if trigger_retrain:
         click.echo("\nGitHub Actions retrain workflow triggered.")
-        click.echo("Monitor at: https://github.com/Preempt-analytics/predictive-maintenance-capstone/actions")
+        click.echo(f"Monitor at: https://github.com/{GITHUB_REPO}/actions/workflows/retrain.yml")
     else:
         click.echo("\nCSV updated on DagsHub. No retrain triggered (retrain.trigger unchanged).")
 
@@ -605,6 +663,13 @@ def _push_to_remote(
     ),
 )
 @click.option(
+    "--verbose",
+    is_flag=True,
+    default=False,
+    help="Print full export summary (failure type counts, UDI range, first 3 rows). "
+         "Default is one summary line — enough for the monitor's automated flow.",
+)
+@click.option(
     "--prune-only",
     is_flag=True,
     default=False,
@@ -624,6 +689,7 @@ def main(
     purge: bool,
     push: bool,
     retrain: bool,
+    verbose: bool,
     prune_only: bool,
 ) -> None:
     """Convert simulation.db readings to the AI4I Parquet format for DVC retraining.
@@ -719,22 +785,28 @@ def main(
     export_df = convert_to_parquet_format(sim_df, starting_udi)
 
     # ── Preview ────────────────────────────────────────────────────────────────
+    # Default: one concise line so the automated monitor flow stays readable.
+    # --verbose: full breakdown useful when debugging data quality issues.
     failure_rate = export_df["Machine failure"].mean()
-    hdf_count    = export_df["HDF"].sum()
-    pwf_count    = export_df["PWF"].sum()
-    osf_count    = export_df["OSF"].sum()
-    twf_count    = export_df["TWF"].sum()
-
-    click.echo(f"\nExport summary:")
-    click.echo(f"  Rows to export      : {len(export_df):,}")
-    click.echo(f"  Failure rate        : {failure_rate:.1%}")
-    click.echo(f"  HDF flags set       : {hdf_count:,}  ({hdf_count/len(export_df):.1%})")
-    click.echo(f"  PWF flags set       : {pwf_count:,}  ({pwf_count/len(export_df):.1%})")
-    click.echo(f"  OSF flags set       : {osf_count:,}  ({osf_count/len(export_df):.1%})")
-    click.echo(f"  TWF flags set       : {twf_count:,}  ({twf_count/len(export_df):.1%})")
-    click.echo(f"  UDI range           : {starting_udi} -> {starting_udi + len(export_df) - 1}")
-    click.echo(f"\nFirst 3 export rows:")
-    click.echo(export_df.head(3).to_string(index=False))
+    click.echo(
+        f"\n  {len(export_df):,} rows ready for upload  "
+        f"(failure rate {failure_rate:.0%})"
+    )
+    if verbose:
+        hdf_count = export_df["HDF"].sum()
+        pwf_count = export_df["PWF"].sum()
+        osf_count = export_df["OSF"].sum()
+        twf_count = export_df["TWF"].sum()
+        click.echo(f"\nExport summary:")
+        click.echo(f"  Rows to export      : {len(export_df):,}")
+        click.echo(f"  Failure rate        : {failure_rate:.1%}")
+        click.echo(f"  HDF flags set       : {hdf_count:,}  ({hdf_count/len(export_df):.1%})")
+        click.echo(f"  PWF flags set       : {pwf_count:,}  ({pwf_count/len(export_df):.1%})")
+        click.echo(f"  OSF flags set       : {osf_count:,}  ({osf_count/len(export_df):.1%})")
+        click.echo(f"  TWF flags set       : {twf_count:,}  ({twf_count/len(export_df):.1%})")
+        click.echo(f"  UDI range           : {starting_udi} -> {starting_udi + len(export_df) - 1}")
+        click.echo(f"\nFirst 3 export rows:")
+        click.echo(export_df.head(3).to_string(index=False))
 
     if dry_run:
         click.echo("\n[DRY RUN] No files written.")
