@@ -322,9 +322,19 @@ def check_api_health(api_url: str) -> None:
         print(f"\nERROR: Cannot connect to the API at {api_url}.")
         print("  The API must be running before the simulator starts.")
         print("  Start it with:  uvicorn src.api:app --reload")
+        print("  (or, in Docker:  docker compose ps / docker compose logs api)")
+        sys.exit(1)
+    except httpx.TimeoutException:
+        # The API process exists but hasn't answered in 5s — most likely it's
+        # still loading the model from DagsHub (can take a minute on first run),
+        # not a permanent failure, so this gets different guidance than ConnectError.
+        print(f"\nERROR: The API at {api_url} did not respond in time.")
+        print("  It may still be starting up - loading the model can take a minute on first run.")
+        print("  Wait a moment and try again. To see what it's doing:  docker compose logs api")
         sys.exit(1)
     except Exception as exc:
-        print(f"\nERROR: API health check failed: {exc}")
+        print(f"\nERROR: Could not check the API's health.")
+        print(f"  Technical detail: {exc}")
         sys.exit(1)
 
     if not data.get("model_loaded"):
@@ -630,10 +640,13 @@ def run_simulation(
             except httpx.HTTPStatusError as exc:
                 print(f"  [reading {i+1}] WARNING: API error {exc.response.status_code} — skipping.")
                 continue
-            except httpx.ConnectError as exc:
+            except httpx.ConnectError:
                 # Transient connection hiccup (e.g. a momentary port/socket issue) —
                 # skip this one reading instead of crashing a run thousands deep.
-                print(f"  [reading {i+1}] WARNING: connection error ({exc}) — skipping.")
+                # The raw exception here is a multi-line urllib3 stack-trace-style
+                # string that tells the reader nothing useful; the plain phrase
+                # says exactly as much as they need mid-run.
+                print(f"  [reading {i+1}] WARNING: lost connection to the API - skipping.")
                 continue
 
             # ── Detect binary vs multiclass from the response ───────────────────
@@ -731,6 +744,14 @@ def run_simulation(
     help="Delete all existing rows from simulation.db before starting. Use this to begin a clean run.",
 )
 @click.option(
+    "--pause", is_flag=True, default=False,
+    help=(
+        "Show the Press-Enter primer pause even if simulation.db already has rows. "
+        "By default the pause only fires once, ever, on a genuinely empty database — "
+        "use this flag to force it again for a demo or walkthrough."
+    ),
+)
+@click.option(
     "--detect-drift", "detect_drift", is_flag=True, default=False,
     help=(
         "Run drift detection automatically after simulation completes. "
@@ -746,6 +767,14 @@ def run_simulation(
         "Only safe with --mode normal."
     ),
 )
+@click.option(
+    "--demo", is_flag=True, default=False,
+    help=(
+        "Print a short welcome explaining the full retraining-loop walkthrough "
+        "(simulation, drift check, browser report, GitHub Actions) before starting. "
+        "Purely informational — does not change what the run actually does."
+    ),
+)
 def main(
     mode: str,
     n_readings: int,
@@ -753,14 +782,41 @@ def main(
     interval: float,
     api_url: str,
     reset: bool,
+    pause: bool,
     detect_drift: bool,
     export_on_drift: bool,
+    demo: bool,
 ) -> None:
     """Simulate sensor readings, send each to the prediction API, and store results.
 
     The API must be running before the simulator starts. Start it with:
       uvicorn src.api:app --reload
     """
+    # ── Full retraining-loop welcome ─────────────────────────────────────────
+    # Chaining this simulator with --detect-drift --export-on-drift is the
+    # closest thing this repo has to a one-command retraining-loop demo, so
+    # --demo explains up front what's about to happen — same front-load-the-
+    # context primer approach used elsewhere in this file.
+    if demo:
+        print()
+        print("═" * 60)
+        print("  Full retraining loop — what's about to happen")
+        print("═" * 60)
+        print()
+        print("  1. Abnormal readings will be generated and sent to the")
+        print("     prediction API.")
+        print("  2. Drift detection will run immediately and print a report in")
+        print("     this terminal — you'll see which sensor features shifted")
+        print("     and whether the threshold was crossed.")
+        print("  3. If drift was detected and --export-on-drift is set, a")
+        print("     retraining workflow will appear in GitHub Actions within a")
+        print("     few minutes and run automatically. Click into that run")
+        print("     (not just the list) to watch its steps happen live.")
+        print()
+        if sys.stdin.isatty():
+            input("  Press Enter to continue...")
+            print()
+
     print("\nPredictive Maintenance — Sensor Simulator")
     print(f"  Mode       : {mode}")
     print(f"  Machines   : {n_machines}")
@@ -780,6 +836,12 @@ def main(
         conn.commit()
         print(f"  Database reset — {deleted} existing row(s) deleted.")
 
+    # ── First-run detection ──────────────────────────────────────────────────
+    # Checked AFTER --reset so --reset doubles as a deliberate way to re-see the
+    # first-run primer pause — useful for testing it, or for someone who wants a
+    # clean "first impression" run without a brand-new clone.
+    is_first_run = conn.execute("SELECT COUNT(*) FROM sensor_readings").fetchone()[0] == 0
+
     # --n-readings 0 means "just reset, don't simulate" — no API needed.
     if n_readings == 0:
         conn.close()
@@ -789,7 +851,38 @@ def main(
     # This check is deferred until here so --reset can run without the API.
     check_api_health(api_url)
 
+    # ── First-run primer ─────────────────────────────────────────────────────
+    # What follows is hundreds of scrolling status lines — the single most
+    # disorienting moment for someone running this for the first time, since
+    # nothing before it explains what a "reading" is or why there are so many.
+    # Naming the API from step 1 ties this step to the pipeline the reader
+    # already built, not just to itself, before the wall of text can raise
+    # "did I just break it?" on its own.
+    print()
+    print("  ── Simulation primer ─────────────────────────────────────────────────────")
+    print("  This step runs the Simulation Engine — built to mimic real sensor")
+    print("  readings from a factory floor. It generates one line per simulated")
+    print("  machine reading and sends it to the API you set up in step 1, which")
+    print("  predicts failure risk in real time. This is expected output, not")
+    print("  an error; let it scroll, or skip ahead once it finishes. In a real")
+    print("  deployment, actual machine sensors would take the simulator's place.\n")
+
+    # ── Smoke-test pause ──────────────────────────────────────────────────────
+    # Fires on a genuinely first-ever run (empty DB) or when --pause forces it.
+    # Always still gated on isatty(): a background subprocess call allocates no
+    # TTY, so this never blocks an automatic drift → retrain loop.
+    if (is_first_run or pause) and sys.stdin.isatty():
+        input("  Press Enter to continue...")
+        print()
+
     print("  Database ready. Starting simulation...\n")
+
+    # Captured before the loop writes anything, so every row this run stores
+    # gets a timestamp strictly after this value — lets the drift check below
+    # scope itself to "readings this run generated" via --since, instead of
+    # diluting a fresh injected spike against every past run's data sitting
+    # in simulation.db.
+    run_started_at = datetime.now(timezone.utc).isoformat()
 
     try:
         run_simulation(api_url, conn, mode, n_readings, interval, n_machines)
@@ -812,9 +905,11 @@ def main(
         )
     if run_detection:
         detect_script = Path(__file__).parent.parent / "scripts" / "detect_drift.py"
-        cmd = [sys.executable, str(detect_script)]
+        cmd = [sys.executable, str(detect_script), "--since", run_started_at]
         if export_on_drift:
             cmd.append("--export-on-drift")   # pass through: export+push on drift
+        if pause:
+            cmd.append("--pause")   # pass through: force detect_drift.py's own primer pause
         print("\n" + "─" * 60)
         print("  Auto drift detection starting...")
         print("─" * 60 + "\n")
