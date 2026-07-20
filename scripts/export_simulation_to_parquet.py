@@ -155,6 +155,19 @@ REPO_ROOT      = Path(__file__).resolve().parent.parent
 DB_PATH        = REPO_ROOT / "data" / "simulation.db"  # inside data/ so the existing Docker volume covers it
 DEFAULT_OUTPUT = REPO_ROOT / "data" / "ai4i2020.parquet"  # Parquet replaces the growing CSV
 
+# ── Rolling cap on accumulated simulated data ─────────────────────────────────
+# ai4i2020.parquet is a single file shared by every user of this DagsHub remote
+# — it has no natural ceiling, so every successful retrain makes it a little
+# bigger, forever. That directly slows down the next dvc push, the next GitHub
+# Actions dvc pull, and every subsequent retrain's training time — a shared,
+# compounding cost. BASELINE_ROW_COUNT matches the original AI4I dataset's UDI
+# range (1-10,000) exactly, so those rows are never trimmed. MAX_SIMULATED_ROWS
+# reuses detect_drift.py's CURRENT_DATA_LIMIT reasoning: Evidently's tests
+# plateau in accuracy around 5,000-10,000 rows, so keeping more simulated rows
+# than that buys nothing — it only makes every future export slower to upload.
+BASELINE_ROW_COUNT = 10_000
+MAX_SIMULATED_ROWS = 10_000
+
 # ── Failure type derivation thresholds ───────────────────────────────────────
 # From Matzka (2020) — the same rules used to generate the original labels.
 
@@ -305,6 +318,32 @@ def purge_exported_rows(db_path: Path, row_ids: list[int]) -> int:
     return deleted
 
 
+def enforce_row_cap(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
+    """Keep the original baseline rows plus only the MAX_SIMULATED_ROWS most
+    recent simulated rows, dropping older simulated rows once the cap is
+    exceeded.
+
+    WHY filter by UDI instead of row position?
+    UDI is monotonically increasing and assigned in append order (see the
+    starting_udi logic in main()), so "highest UDI" and "most recently
+    simulated" are the same thing regardless of how the rows happen to be
+    ordered on disk. Filtering by value here is also self-documenting: it
+    doesn't rely on an unstated assumption that row order matches append order.
+
+    Returns the (possibly trimmed) DataFrame and how many rows were dropped,
+    so callers can report what happened instead of trimming silently.
+    """
+    simulated = df[df["UDI"] > BASELINE_ROW_COUNT]
+    if len(simulated) <= MAX_SIMULATED_ROWS:
+        return df, 0
+
+    baseline       = df[df["UDI"] <= BASELINE_ROW_COUNT]
+    kept_simulated = simulated.sort_values("UDI").tail(MAX_SIMULATED_ROWS)
+    trimmed        = pd.concat([baseline, kept_simulated], ignore_index=True)
+    dropped        = len(df) - len(trimmed)
+    return trimmed, dropped
+
+
 def convert_to_parquet_format(sim_df: pd.DataFrame, starting_udi: int) -> pd.DataFrame:
     """Convert simulation DataFrame to original CSV column layout.
 
@@ -344,7 +383,9 @@ def convert_to_parquet_format(sim_df: pd.DataFrame, starting_udi: int) -> pd.Dat
 # decode a base64 Ed25519 deploy key at runtime and inject it via GIT_SSH_COMMAND.
 # If not set, git uses whatever credential is already configured (dev/CI).
 
-def _push_to_remote(data_path: Path, n_rows: int, trigger_retrain: bool = False) -> None:
+def _push_to_remote(
+    data_path: Path, n_rows: int, trigger_retrain: bool = False, verb: str = "add"
+) -> None:
     """Run dvc add/push and git commit/push to update the training dataset.
 
     When trigger_retrain is True, retrain.trigger is also updated and staged.
@@ -355,9 +396,11 @@ def _push_to_remote(data_path: Path, n_rows: int, trigger_retrain: bool = False)
 
     Args:
         data_path:       Path to the Parquet file that was just written.
-        n_rows:          Number of newly exported rows (used in the commit message).
+        n_rows:          Number of rows the commit message should mention.
         trigger_retrain: True → update retrain.trigger and fire GitHub Actions.
                          False → push data only, no workflow triggered.
+        verb:            "add" for a normal export, "prune" when n_rows counts
+                         rows removed instead of added — only changes wording.
     """
     dvc_pointer     = Path(str(data_path) + ".dvc")             # data/ai4i2020.parquet.dvc
     retrain_trigger = REPO_ROOT / "retrain.trigger"             # project-root sentinel file
@@ -366,10 +409,10 @@ def _push_to_remote(data_path: Path, n_rows: int, trigger_retrain: bool = False)
         # Write a UTC timestamp so git log shows exactly when each retrain was triggered.
         ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         retrain_trigger.write_text(f"drift detected: {ts}\n")   # change content → workflow fires
-        commit_msg = f"retrain: add {n_rows:,} simulated observations [drift]"
+        commit_msg = f"retrain: {verb} {n_rows:,} simulated observations [drift]"
         git_add_targets = [str(dvc_pointer), str(retrain_trigger)]
     else:
-        commit_msg = f"data: add {n_rows:,} simulated observations [no retrain]"
+        commit_msg = f"data: {verb} {n_rows:,} simulated observations [no retrain]"
         git_add_targets = [str(dvc_pointer)]                     # retrain.trigger unchanged → no workflow
 
     # ── SSH deploy key setup ──────────────────────────────────────────────────
@@ -496,6 +539,17 @@ def _push_to_remote(data_path: Path, n_rows: int, trigger_retrain: bool = False)
         "is pushed (data accumulates) but no workflow runs."
     ),
 )
+@click.option(
+    "--prune-only",
+    is_flag=True,
+    default=False,
+    help=(
+        "Trim the EXISTING output file down to baseline + the most recent "
+        f"{MAX_SIMULATED_ROWS:,} simulated rows and stop — ignores simulation.db "
+        "entirely, so this runs even when there is nothing new to export. "
+        "Combine with --push to upload the trimmed file immediately."
+    ),
+)
 def main(
     output_path: str,
     db_path: str,
@@ -505,6 +559,7 @@ def main(
     purge: bool,
     push: bool,
     retrain: bool,
+    prune_only: bool,
 ) -> None:
     """Convert simulation.db readings to the AI4I Parquet format for DVC retraining.
 
@@ -522,6 +577,38 @@ def main(
     """
     output = Path(output_path)
     db     = Path(db_path)
+
+    # ── Prune-only mode ────────────────────────────────────────────────────────
+    # Bypasses simulation.db entirely — this trims the file DVC already has on
+    # disk, which matters when the cap needs enforcing right now (e.g. a one-off
+    # cleanup) rather than waiting for the next simulation run to trigger it via
+    # the normal write path below.
+    if prune_only:
+        if not output.exists():
+            click.echo(f"ERROR: {output} does not exist — nothing to prune.", err=True)
+            sys.exit(1)
+        existing_full     = pd.read_parquet(output)
+        trimmed, dropped  = enforce_row_cap(existing_full)
+        if dropped == 0:
+            click.echo(f"  {len(existing_full):,} rows — already within the "
+                       f"{MAX_SIMULATED_ROWS:,}-row simulated cap. Nothing to prune.")
+            return
+        click.echo(f"  Pruning {dropped:,} old simulated rows "
+                   f"({len(existing_full):,} -> {len(trimmed):,} rows).")
+        if dry_run:
+            click.echo("\n[DRY RUN] No files written.")
+            return
+        trimmed.to_parquet(output, index=False)
+        if push:
+            _push_to_remote(output, dropped, trigger_retrain=retrain, verb="prune")
+        else:
+            click.echo("\nNext steps:")
+            click.echo("  dvc add data/ai4i2020.parquet")
+            click.echo("  dvc push data/ai4i2020.parquet")
+            click.echo("  git add data/ai4i2020.parquet.dvc")
+            click.echo('  git commit -m "data: prune old simulated rows"')
+            click.echo("  git push")
+        return
 
     # ── Load simulation rows ───────────────────────────────────────────────────
     click.echo(f"\nLoading simulation data from {db} ...")
@@ -592,8 +679,12 @@ def main(
 
     # ── Write ──────────────────────────────────────────────────────────────────
     if append and output.exists():
-        existing_full = pd.read_parquet(output)                       # load the full existing dataset
-        combined      = pd.concat([existing_full, export_df], ignore_index=True)
+        existing_full     = pd.read_parquet(output)                   # load the full existing dataset
+        combined          = pd.concat([existing_full, export_df], ignore_index=True)
+        combined, dropped = enforce_row_cap(combined)                 # keep the file from growing forever
+        if dropped:
+            click.echo(f"  Also pruned {dropped:,} old simulated rows to stay within the "
+                       f"{MAX_SIMULATED_ROWS:,}-row cap.")
         combined.to_parquet(output, index=False)                      # overwrite with combined rows
         click.echo(f"\nAppended {len(export_df):,} rows → {output}")
         click.echo(f"  Total rows in Parquet: {len(combined):,}")
