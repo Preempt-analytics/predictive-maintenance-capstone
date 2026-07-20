@@ -141,11 +141,12 @@ import stat
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import click
 import pandas as pd
+import requests  # already a direct dependency (used by mlflow/dvc) — no new package needed
 
 # ── Repository roots ──────────────────────────────────────────────────────────
 # This script lives in scripts/. Data and DB live at the project root.
@@ -167,6 +168,18 @@ DEFAULT_OUTPUT = REPO_ROOT / "data" / "ai4i2020.parquet"  # Parquet replaces the
 # than that buys nothing — it only makes every future export slower to upload.
 BASELINE_ROW_COUNT = 10_000
 MAX_SIMULATED_ROWS = 10_000
+
+# ── Retrain rate limit ─────────────────────────────────────────────────────────
+# A single global allowance, shared by every user of this repo and the
+# automated monitor alike — this is a courtesy for well-behaved callers only,
+# checked here before they even try to push. It cannot stop someone using the
+# deploy key directly to push a retrain.trigger change, bypassing this script
+# entirely; retrain.yml's own workflow-level check is what actually protects
+# against that (see .github/workflows/retrain.yml) — keep both constants below
+# in sync with the ones defined there.
+RETRAIN_WINDOW_SECONDS = 3600   # the rolling window the limit applies over (1 hour)
+MAX_RETRAINS_PER_HOUR  = 10     # how many retrainings are allowed inside that window
+GITHUB_REPO = "Preempt-analytics/predictive-maintenance-capstone"
 
 # ── Failure type derivation thresholds ───────────────────────────────────────
 # From Matzka (2020) — the same rules used to generate the original labels.
@@ -383,6 +396,42 @@ def convert_to_parquet_format(sim_df: pd.DataFrame, starting_udi: int) -> pd.Dat
 # decode a base64 Ed25519 deploy key at runtime and inject it via GIT_SSH_COMMAND.
 # If not set, git uses whatever credential is already configured (dev/CI).
 
+def _recent_retrain_count(window_seconds: int = RETRAIN_WINDOW_SECONDS) -> int | None:
+    """Count retrain.yml runs that started within the last `window_seconds`.
+
+    Queries the (public, unauthenticated) GitHub API rather than any local
+    file — retrain.trigger only ever holds the SINGLE most recent timestamp,
+    which can't tell "how many happened in the last hour" on its own, and a
+    local counter file would need its own syncing logic across every clone.
+    The workflow's own run history is already the one place a count like this
+    is authoritative and shared by everyone.
+
+    Returns None if the count can't be determined (network issue, unexpected
+    response, etc.) — callers should fail OPEN on None rather than blocking.
+    """
+    try:
+        resp = requests.get(
+            f"https://api.github.com/repos/{GITHUB_REPO}/actions/workflows/retrain.yml/runs",
+            params={"per_page": 30},
+            timeout=5,
+        )
+        resp.raise_for_status()
+        runs = resp.json().get("workflow_runs", [])
+    except (requests.RequestException, ValueError):
+        return None
+
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=window_seconds)
+    count = 0
+    for run in runs:
+        try:
+            created = datetime.strptime(run["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        except (KeyError, ValueError):
+            continue
+        if created >= cutoff:
+            count += 1
+    return count
+
+
 def _push_to_remote(
     data_path: Path, n_rows: int, trigger_retrain: bool = False, verb: str = "add"
 ) -> None:
@@ -404,6 +453,22 @@ def _push_to_remote(
     """
     dvc_pointer     = Path(str(data_path) + ".dvc")             # data/ai4i2020.parquet.dvc
     retrain_trigger = REPO_ROOT / "retrain.trigger"             # project-root sentinel file
+
+    if trigger_retrain:
+        count = _recent_retrain_count()
+        if count is not None and count >= MAX_RETRAINS_PER_HOUR:
+            click.echo(
+                f"\n  You've used all {MAX_RETRAINS_PER_HOUR} retrainings allowed this "
+                f"hour — skipping this one to avoid flooding the pipeline. Data will "
+                f"still upload; retrainings free up again on a rolling basis as this "
+                f"hour's earlier runs age past the 1-hour mark."
+            )
+            trigger_retrain = False   # falls through to the data-only branch below
+        elif count is not None and count >= MAX_RETRAINS_PER_HOUR // 2:
+            click.echo(
+                f"\n  Heads up: this will be retraining {count + 1} of "
+                f"{MAX_RETRAINS_PER_HOUR} allowed this hour."
+            )
 
     if trigger_retrain:
         # Write a UTC timestamp so git log shows exactly when each retrain was triggered.
