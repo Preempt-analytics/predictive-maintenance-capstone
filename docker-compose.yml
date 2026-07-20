@@ -123,24 +123,24 @@ services:
       - ./data:/app/data # simulation.db + baseline CSV
       - ./reports:/app/reports # drift HTML reports
 
-      # ── Git access for the retrain push ────────────────────────────────────
-      # The Dockerfile excludes .git (see .dockerignore), so the container has
-      # no git repo by default. The monitor needs git to commit retrain.trigger
-      # and push to GitHub so GitHub Actions fires the retrain workflow.
+      # ── Git and DVC access for the retrain push ────────────────────────────
+      # The Dockerfile excludes .git and .dvc (see .dockerignore), so the
+      # container has no git repo and no DVC remote config by default. The
+      # monitor needs both: git to commit retrain.trigger and push to GitHub
+      # so GitHub Actions fires the retrain workflow, and .dvc/config (the
+      # DagsHub remote URL) for `dvc add`/`dvc push` to have anywhere to push to.
       #
-      # Solution: mount .git from the host. This gives the container the full
-      # git history and the origin remote already pointing at the correct repo —
-      # the demo repo when cloned from predictive-maintenance-demo, the main
-      # repo when running locally in development.
+      # Mounting .git gives the container the full git history and the origin
+      # remote already pointing at the correct repo.
       #
-      # The push uses HTTPS credentials from GIT_REMOTE_URL in .env:
-      #   GIT_REMOTE_URL=https://<github-pat>@github.com/Preempt-analytics/predictive-maintenance-demo.git
-      # export_simulation_to_parquet.py reads this variable and calls
-      # `git remote set-url origin $GIT_REMOTE_URL` before pushing, so no
-      # SSH key setup is needed on the demo user's machine.
-      #
-      # Uncomment the line below to enable git push from the monitor container:
-      # - ./.git:/app/.git
+      # export_simulation_to_parquet.py passes GIT_REMOTE_URL (set in .env)
+      # directly as the `git push` destination when it's set — either an SSH
+      # URL with a deploy key (GIT_SSH_KEY_B64 also set) or an HTTPS URL with
+      # an embedded token — so origin's own configured URL is never relied on
+      # or rewritten. If GIT_REMOTE_URL is unset, git push uses origin as-is,
+      # same as running the script by hand.
+      - ./.git:/app/.git
+      - ./.dvc:/app/.dvc
 
     depends_on:
       api:
@@ -179,6 +179,11 @@ services:
 
     volumes:
       - ./data:/app/data # simulation.db is written here by the simulator
+      # Without this, a --detect-drift HTML report only exists inside this
+      # throwaway --rm container and is lost the moment it exits — the host
+      # reports/ dir would keep showing whatever the long-running monitor
+      # container last wrote instead.
+      - ./reports:/app/reports
 
     depends_on:
       api:
