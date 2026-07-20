@@ -36,7 +36,11 @@ KEY VOCABULARY (read once, then the code will make sense)
   Chi-squared test  : used for categorical features (machine type L/M/H).
                       Tests whether the proportions of categories have changed.
   DRIFT_THRESHOLD   : the fraction of drifted features above which we raise an
-                      alert.  Default is 0.25 — override with --threshold.
+                      alert.  Default is 0.2 — override with --threshold. This
+                      is a different, unrelated number from the per-feature
+                      test threshold (0.1) shown in the per-column table below —
+                      one caps an individual feature's distance, the other caps
+                      what share of all features may fail before we alert.
 
 EVIDENTLY API (version 0.7.x) — what is different from older tutorials
 ──────────────────────────────────────────────────────────────────────────
@@ -100,11 +104,12 @@ REPORT_DIR    = _ROOT / "reports"                         # where the HTML repor
 # ai4i2020_baseline.csv is locked at project start and never changes, so drift
 # is always measured against the same original ground truth.
 
-# 0.33 ≈ 3/9 — alert if two or more features drift. Missing real drift is more costly
-# than a false alarm in a safety-critical context (unplanned downtime, failed components),
-# so we err on the side of sensitivity without triggering on a single noisy feature.
-# Override at runtime with --threshold without editing this file.
-DRIFT_THRESHOLD = 0.33
+# 0.2 * 9 features ≈ 1.8 — alert once two or more features drift. Missing real
+# drift is more costly than a false alarm in a safety-critical context (unplanned
+# downtime, failed components), so we err on the side of sensitivity without
+# triggering on a single noisy feature. Override at runtime with --threshold
+# without editing this file.
+DRIFT_THRESHOLD = 0.2
 
 # Evidently's statistical tests (KS, Wasserstein) plateau in accuracy at around
 # 5,000–10,000 rows — loading more does not improve detection quality but slows
@@ -190,6 +195,7 @@ def run_drift_report(
     reference: pd.DataFrame,
     current: pd.DataFrame,
     report_path: pathlib.Path,
+    drift_share: float = DRIFT_THRESHOLD,
 ) -> dict:
     """Build the Evidently Report, run it, save HTML, return the results dict.
 
@@ -209,6 +215,15 @@ def run_drift_report(
 
     We use the "share" value to compare against DRIFT_THRESHOLD in main().
 
+    WHY drift_share IS PASSED EXPLICITLY
+    ─────────────────────────────────────
+    DataDriftPreset and DriftedColumnsCount both default drift_share to 0.5
+    when not given. That default drives the HTML report's own "Dataset Drift"
+    headline panel ("threshold is 0.5") completely independently of the
+    DRIFT_THRESHOLD this script actually verdicts on — so the report and the
+    console output used to disagree. Passing our threshold through makes the
+    HTML panel match the printed verdict.
+
     SNAPSHOT vs REPORT (Evidently 0.7.x)
     ─────────────────────────────────────
     In this version, report.run() RETURNS a Snapshot object instead of
@@ -218,9 +233,9 @@ def run_drift_report(
       snapshot.json()       → same but as a JSON string
     """
     report = Report(metrics=[
-        DataDriftPreset(),       # per-column drift tests → drives the HTML histograms
-        DataSummaryPreset(),     # data-quality checks and column-level stats
-        DriftedColumnsCount(),   # aggregate: N drifted / M total → drives the verdict
+        DataDriftPreset(drift_share=drift_share),     # per-column drift tests → drives the HTML histograms
+        DataSummaryPreset(),                          # data-quality checks and column-level stats
+        DriftedColumnsCount(drift_share=drift_share),  # aggregate: N drifted / M total → drives the verdict
     ])
 
     # report.run() executes all the statistical tests and returns a Snapshot.
@@ -286,6 +301,12 @@ def print_per_column_results(result: dict) -> None:
                                  Jensen-Shannon distance (output: distance; drift if > 0.1)
     The threshold shown next to each row is the one Evidently used internally.
     """
+    # "Thresh" below is per-feature — it decides one row's Drift? column. It is
+    # not the same number as the "Threshold" printed in the [4/4] Verdict further
+    # down, which is the separate, unrelated share of *all* features that must
+    # individually drift before the whole run is flagged. Two different scales;
+    # spelled out here since seeing 0.10 and 20% side by side otherwise reads
+    # like a contradiction.
     print(f"\n  {'Feature':<28} {'Test':<30} {'Value':>10}  {'Thresh':>7}  Drift?")
     print("  " + "-" * 78)
 
@@ -363,12 +384,59 @@ Examples:
             "Only safe when the simulator ran in --mode normal."
         ),
     )
+    parser.add_argument(
+        "--pause",
+        action="store_true",
+        default=False,
+        help=(
+            "Show the Press-Enter primer pause even if a report already exists. "
+            "By default the pause only fires once, ever, on a genuinely first run — "
+            "the background monitor container re-creates the report every check, so "
+            "without this flag the pause almost never fires in practice. Passed "
+            "through automatically when the simulator is run with --pause."
+        ),
+    )
     args = parser.parse_args()
 
+    # ── First-run detection ───────────────────────────────────────────────────
+    # No prior HTML report on disk means drift detection has never completed
+    # here before. Stage 3 below writes this same path, so this only reads
+    # True once. To deliberately re-arm the pause (e.g. to test it): delete
+    # the report, `rm reports/drift_report.html` — there is no --reset flag.
+    is_first_run = not pathlib.Path(args.report).exists()
+
+    # ── First-run primer ─────────────────────────────────────────────────────
+    # The [1/4]..[4/4] stages below are a technical report — column names,
+    # distances, thresholds — written for someone debugging a drift alert, not
+    # for a first-time reader who just typed the run command. Naming what feeds
+    # this step (the simulation just run) and what it feeds (an automatic
+    # retrain) ties it to the pipeline instead of leaving it self-contained,
+    # before the wall of statistics below can read like an error screen on its own.
+    print()
+    print("  ── Drift Detection primer ────────────────────────────────────────────────")
+    print("  This step runs Drift Detection — it compares the readings your")
+    print("  simulation just generated to the data the model was originally")
+    print("  trained on, to check whether its assumptions about the factory")
+    print("  floor still hold. If too many features have shifted, the pipeline")
+    print("  retrains the model automatically. The detail below is technical —")
+    print("  skip to the verdict at the bottom for the headline result.")
+    print()
+
+    # ── Smoke-test pause ──────────────────────────────────────────────────────
+    # Sits right after the primer and before any status output, so the reader
+    # has actually seen the explanation before the technical report starts
+    # scrolling. Fires on a genuinely first-ever run or when --pause forces it.
+    # Always still gated on isatty(): the background monitor calls this script
+    # as a subprocess with no TTY, so this never blocks the automatic
+    # drift → retrain loop.
+    if (is_first_run or args.pause) and sys.stdin.isatty():
+        input("  Press Enter to continue...")
+        print()
+
     # ── Stage 1: Load data ────────────────────────────────────────────────────
-    print("-" * 72)
-    print("  Predictive Maintenance  - Drift Detection")
-    print("-" * 72)
+    print()
+    print("  Checking for drift on the readings you just generated...")
+    print()
 
     print(f"\n[1/4] Reference data  : {args.csv}")
     reference = load_reference_data(pathlib.Path(args.csv))
@@ -378,6 +446,20 @@ Examples:
     print(f"\n[2/4] Current data    : {args.db}  ({since_label})")
     current = load_current_data(pathlib.Path(args.db), since=args.since)
     print(f"      Loaded {len(current):,} rows")
+
+    # Evidently's Report.run() rejects current_data outright when it has 0 rows
+    # (pandas treats a 0-row frame as "empty" regardless of column count) and
+    # raises an unhandled ValueError. 0 rows is the normal state on a fresh
+    # `docker compose up` — monitor.py runs this check immediately at startup,
+    # before any simulator has ever generated a reading. Bail out here with a
+    # friendly message instead of letting that crash surface as a stack trace.
+    if len(current) == 0:
+        print(
+            "\n  No simulation data yet — nothing to compare against the baseline."
+        )
+        print("  Run the simulator first, then drift checks will have data to work with:")
+        print("    docker compose run --rm simulator --mode normal --n-readings 500")
+        sys.exit(0)
 
     too_few = len(current) < 30
     if too_few:
@@ -401,7 +483,7 @@ Examples:
 
     # ── Stage 2: Run Evidently ────────────────────────────────────────────────
     print(f"\n[3/4] Running Evidently...")
-    result = run_drift_report(reference, current, pathlib.Path(args.report))
+    result = run_drift_report(reference, current, pathlib.Path(args.report), drift_share=args.threshold)
     print(f"      HTML report saved -> {args.report}")
 
     # ── Stage 3: Print per-column table ───────────────────────────────────────
@@ -411,6 +493,8 @@ Examples:
     drift_share, drifted_count, total_count = extract_drift_summary(result)
 
     print(f"[4/4] Verdict")
+    print(f"      (this threshold is separate from the per-feature 'Thresh' column above —")
+    print(f"       that one decides a single feature's Drift? column; this one decides the run)")
     print(f"      Threshold  : {args.threshold:.0%} of features must drift to trigger alert")
     print(f"      Detected   : {drifted_count}/{total_count} features drifted ({drift_share:.0%})")
 
@@ -422,9 +506,17 @@ Examples:
             # Drift confirmed: export CSV and update retrain.trigger in the same commit.
             # --retrain writes a timestamp to retrain.trigger, which GitHub Actions watches.
             print(f"  --export-on-drift set: exporting data and triggering retrain workflow...")
-            subprocess.run(
-                [sys.executable, str(export_script), "--push", "--retrain"], check=True
+            # No check=True here: a failed export (e.g. no internet) would otherwise
+            # raise an unhandled CalledProcessError and dump a raw Python traceback.
+            # The export script already prints its own plain-English diagnosis; we
+            # just need to stop without a stack trace if it exits non-zero.
+            export_result = subprocess.run(
+                [sys.executable, str(export_script), "--push", "--retrain"]
             )
+            if export_result.returncode != 0:
+                print("\n  ERROR: Export/push failed - see the detail printed above.")
+                print(f"  Retry manually once the issue is fixed: python {export_script} --push --retrain")
+                sys.exit(1)
         else:
             print(f"  Next steps:")
             print(f"    1. Open the HTML report and check which features changed.")
@@ -437,9 +529,13 @@ Examples:
             # No drift: export CSV to keep the training dataset growing, but do NOT update
             # retrain.trigger — the workflow stays silent because there is nothing to learn.
             print(f"  --export-on-drift set: exporting data for accumulation (no retrain trigger)...")
-            subprocess.run(
-                [sys.executable, str(export_script), "--push"], check=True   # no --retrain
+            export_result = subprocess.run(
+                [sys.executable, str(export_script), "--push"]   # no --retrain
             )
+            if export_result.returncode != 0:
+                print("\n  ERROR: Export/push failed - see the detail printed above.")
+                print(f"  Retry manually once the issue is fixed: python {export_script} --push")
+                sys.exit(1)
 
     if too_few:
         print(
