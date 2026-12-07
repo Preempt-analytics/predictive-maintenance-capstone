@@ -1,0 +1,6 @@
+# ── GitHub language statistics ────────────────────────────────────────────────
+# GitHub picks a repo's "main language" by counting bytes, and a notebook's bytes
+# are mostly embedded chart images, not code. The single EDA notebook outweighed
+# all the Python roughly 15 to 1, so the project was labelled "Jupyter Notebook".
+# This only affects the language bar: notebooks still render and diff as before.
+*.ipynb linguist-detectable=false
